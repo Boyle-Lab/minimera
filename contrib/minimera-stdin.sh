@@ -31,7 +31,7 @@ minimera <(clean_fastq) \
     --plot-foldbacks \
     --plot-normal \
     --min-qscore 0 \
-    --monotony-threshold 0.9 \
+    --monotony-threshold 0.95 \
     "$@"
 
 

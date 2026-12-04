@@ -1232,10 +1232,10 @@
 ;;       *plot-foldbacks* t
 ;;       *output-directory* "results/rna")
 
-;; (setf *output-directory* "results/tmp"
+;; (setf *output-directory* "results/benchmark"
 ;;       *worker-threads* 1
-;;       *plot-foldbacks* t
-;;       *monotony-threshold* 0.8
-;;       *plot-normal* t)
+;;       *plot-foldbacks* nil
+;;       ;; *monotony-threshold* 0.8
+;;       *plot-normal* nil)
 
-;; (run "~/downloads/to_steve_smht007_res_and_tier.fastq")
+;; (run "./data/giab-hg002-downsampled/giab-hg002-downsampled.fastq")
