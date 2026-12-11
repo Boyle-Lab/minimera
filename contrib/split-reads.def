@@ -1,0 +1,11 @@
+Bootstrap: docker
+From: debian:bookworm-slim
+
+%files
+    ./build/split-reads /split-reads
+
+%post
+    ln -s /split-reads /usr/local/bin/
+
+%runscript
+    exec split-reads "$@"

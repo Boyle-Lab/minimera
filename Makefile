@@ -6,7 +6,7 @@ binary: build/minimera
 
 all: build/minimera build/minimera.1 build/minimera.sif DOCUMENTATION.markdown
 
-contrib: build/fastq-stats build/minimera.fish
+contrib: build/fastq-stats build/split-reads build/minimera.fish
 
 # Config ----------------------------------------------------------------------
 lisps := $(shell ffind '\.(asd|lisp)$$')
@@ -28,6 +28,10 @@ build/minimera.sif: build/minimera build/minimera.1 contrib/minimera.def
 	mkdir -p build/
 	singularity build --force --fakeroot build/minimera.sif contrib/minimera.def
 
+build/split-reads.sif: build/split-reads contrib/split-reads.def
+	mkdir -p build/
+	singularity build --force --fakeroot build/split-reads.sif contrib/split-reads.def
+
 DOCUMENTATION.markdown: Makefile src/ui.lisp build-manual.lisp
 	sbcl --disable-debugger --load "build-manual.lisp" --quit
 
@@ -44,6 +48,10 @@ build/minimera.fish: $(lisps) Makefile
 build/fastq-stats: contrib/fastq-stats.lisp Makefile
 	mkdir -p build/
 	sbcl --disable-debugger --load "contrib/fastq-stats.lisp" --eval "(fastq-stats:build)" --quit
+
+build/split-reads: contrib/split-reads.lisp Makefile
+	mkdir -p build/
+	sbcl --disable-debugger --load "contrib/split-reads.lisp" --eval "(split-reads:build)" --quit
 
 # Test ------------------------------------------------------------------------
 test:

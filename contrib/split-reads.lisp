@@ -12,6 +12,7 @@
 (defparameter *input-format* :fastq)
 (defparameter *worker-threads* 1)
 (defparameter *interactive* nil)
+(defparameter *report-progress* t)
 
 
 ;;;; Types --------------------------------------------------------------------
@@ -407,7 +408,7 @@
                 :work-function (alexandria:curry #'work/fastq splits)
                 :output-function (alexandria:curry #'output/fastq output-stream)
                 :interactive *interactive*
-                :report-progress nil
+                :report-progress *report-progress*
                 :worker-threads *worker-threads*)))
 
 (defun run/bam (bam-path splits output-path)
@@ -423,35 +424,155 @@
                   :work-function (alexandria:curry #'work/bam splits)
                   :output-function (alexandria:curry #'output/bam bgzf)
                   :interactive *interactive*
-                  :report-progress t
+                  :report-progress *report-progress*
                   :worker-threads *worker-threads*)
       (faster/bgzf::finish-bgzf bgzf))))
 
-(defun run (reads-path splits-path output-path &key (interactive t))
-  (let ((*interactive* interactive)
-        (splits (parse-splits splits-path)))
+(defun run (reads-path splits-path output-path)
+  (let ((splits (parse-splits splits-path)))
     (ecase *input-format*
       (:fastq (run/fastq reads-path splits output-path))
       (:bam (run/bam reads-path splits output-path)))))
 
+;;;; UI -----------------------------------------------------------------------
+
+(defparameter *examples*
+  '(("Split reads from a FASTQ:"
+     . "split-reads path/to/data.fastq splits.csv results.fastq")
+    ("Split reads from a BAM, using 8 worker threads:"
+     . "split-reads --bam --threads 8 path/to/data.bam splits.csv results.bam")))
+
+(defparameter *version* "unknown")
+
+(adopt:define-string *documentation*
+  "split-reads is a small tool for splitting Oxford Nanopore reads at particular ~
+   points from a FASTQ or a BAM.~@
+   ~@
+   READS-PATH must be a path to the FASTQ or BAM file containing the reads.  Use ~
+   --fastq or --bam to specify the input format.  If the input is a BAM file, ~
+   care will be taken to handle the BAM tags appropriately (e.g. splitting base ~
+   modification tags, adjusting start time and duration, etc).~@
+   ~@
+   SPLITS-CSV must be a path to a CSV of split points.  Each line should have ~
+   the read ID as the first field and the coordinates in the read at which to ~
+   split as the rest of the fields, e.g.: \"read-id-1,1234,56789\".  Locations ~
+   are measured from the 5' end of the read, zero-indexed.  Reads whose IDs are ~
+   not included in this file will be written straight through to the output with ~
+   no modifications.~@
+   ~@
+   OUTPUT-PATH must be the path at which to write the results.  The format will ~
+   be the same as the input format.")
+
+(defparameter *o/help*
+  (adopt:make-option 'help
+    :help "Display help and exit."
+    :terse "Display help and exit"
+    :long "help"
+    :short #\h
+    :reduce (constantly t)))
+
+(defparameter *o/version*
+  (adopt:make-option 'version
+    :help "Display version and exit."
+    :terse "Display version and exit"
+    :long "version"
+    :short #\v
+    :reduce (constantly t)))
+
+(defparameter *o/fastq*
+  (adopt:make-option 'fastq
+    :result-key 'input-format
+    :help "Input is a FASTQ file (the default)."
+    :terse "FASTQ input"
+    :long "fastq"
+    :reduce (constantly :fastq)
+    :initial-value :fastq))
+
+(defparameter *o/bam*
+  (adopt:make-option 'bam
+    :result-key 'input-format
+    :help "Input is a BAM file."
+    :terse "BAM input"
+    :long "bam"
+    :reduce (constantly :bam)))
+
+(defparameter *o/threads*
+  (adopt:make-option 'threads
+    :help "Number of worker threads to spawn. Does not include the reader and writer threads (default: 1)."
+    :terse "Number of worker threads"
+    :long "threads"
+    :short #\j
+    :parameter "N"
+    :reduce #'adopt:last
+    :initial-value 1
+    :key #'parse-integer))
+
+(adopt:defparameters (*o/progress* *o/no-progress*)
+  (adopt:make-boolean-options 'progress
+    :long "progress"
+    :help "Report progress as reads are split (the default)."
+    :terse "Report progress"
+    :help-no "Do not report progress."
+    :terse-no "Don't report progress"
+    :initial-value t))
+
+
+(defparameter *ui*
+  (adopt:make-interface
+    :name "split-reads"
+    :usage "[OPTIONS] READS-PATH SPLITS-CSV OUTPUT-PATH "
+    :summary "split reads from a FASTQ or BAM"
+    :help *documentation*
+    :examples *examples*
+    :contents
+    (list *o/help*
+          *o/version*
+          *o/fastq*
+          *o/bam*
+          *o/threads*
+          *o/progress*
+          *o/no-progress*
+          )))
+
+
 
 ;;;; Toplevel -----------------------------------------------------------------
-(defun toplevel ()
-  (run (rest (adopt:argv)) :interactive nil))
+(defun toplevel (&optional argv)
+  (declare (ignore argv)) ; buildapp junk
+  (sb-ext:disable-debugger)
+  (adopt::quit-on-ctrl-c ()
+    (multiple-value-bind (arguments options) (adopt:parse-options-or-exit *ui*)
+      (cond ((gethash 'help options)
+             (adopt:print-help-and-exit *ui* :include-hidden (gethash 'debug options)))
+            ((gethash 'version options)
+             (format t "split-reads ~A~%" *version*)
+             (adopt:exit)))
+      (setf *interactive* nil
+            *worker-threads* (gethash 'threads options)
+            *input-format* (gethash 'input-format options)
+            *report-progress* (gethash 'progress options))
+      (handler-case
+          (progn
+            (assert (= 3 (length arguments)) () "Input, splits, and output must all be given.")
+            (destructuring-bind (input splits output) arguments
+              (run input splits output)))
+        (error (e)
+               (adopt:print-error-and-exit e))))))
 
 (defun build ()
   (sb-ext:save-lisp-and-die "build/split-reads"
     :toplevel #'toplevel
+    :save-runtime-options t
     :executable t
     :compression t))
 
 
 #; Scratch --------------------------------------------------------------------
-(run "../data/giab-tiny/tiny.fastq"
-     "../results/tinytest-fastq/split-points.csv"
-     "../results/tinytest-fastq/split-reads.fastq")
+;; (run "../data/giab-tiny/tiny.fastq"
+;;      "../results/tinytest-fastq/split-points.csv"
+;;      "../results/tinytest-fastq/split-reads.fastq")
 
-(let ((*input-format* :bam))
-  (run "../data/giab-tiny/tiny.bam"
-       "../results/tinytest-fastq/split-points.csv"
-       "../results/tinytest-fastq/split-reads.bam"))
+;; (let ((*input-format* :bam))
+;;   (run "../data/giab-tiny/tiny.bam"
+;;        "../results/tinytest-fastq/split-points.csv"
+;;        "../results/tinytest-fastq/split-reads.bam"))
