@@ -39,8 +39,11 @@
     (with-open-file (csv-stream splits-path)
       (loop :for line = (conserve:read-row csv-stream nil :eof)
             :until (eql line :eof)
-            :do (setf (gethash (first line) result)
-                      (parse-split-points (rest line)))))
+            :for read-id = (first line)
+            :for split-points = (rest line)
+            :do (setf (gethash read-id result)
+                      (append (gethash read-id result (list))
+                              (parse-split-points split-points)))))
     result))
 
 
@@ -223,15 +226,18 @@
     (cons p s)))
 
 (defun unmap-alignment (alignment)
-  (setf (faster/bam::alignment-reference-id      alignment)        -1
-        (faster/bam::alignment-pos               alignment)        -1
-        (faster/bam::alignment-mapq              alignment)         0
-        (faster/bam::alignment-bin               alignment)      4680
-        (faster/bam::alignment-flag              alignment)         4 ; todo do this more properly
-        (faster/bam::alignment-next-pos          alignment)        -1
-        (faster/bam::alignment-next-reference-id alignment)        -1
-        (faster/bam::alignment-cigar             alignment)  (vector)
-        (faster/bam::alignment-tlen              alignment)         0))
+  (let* ((unmapped #x4)
+         (reversed (if (faster/bam::revcompp alignment) #x10 #x00))
+         (flag (logior unmapped reversed)))
+    (setf (faster/bam::alignment-reference-id      alignment)        -1
+          (faster/bam::alignment-pos               alignment)        -1
+          (faster/bam::alignment-mapq              alignment)         0
+          (faster/bam::alignment-bin               alignment)      4680
+          (faster/bam::alignment-flag              alignment)      flag
+          (faster/bam::alignment-next-pos          alignment)        -1
+          (faster/bam::alignment-next-reference-id alignment)        -1
+          (faster/bam::alignment-cigar             alignment)  (vector)
+          (faster/bam::alignment-tlen              alignment)         0)))
 
 
 (defconstant +max-qscore+ 93)
@@ -287,14 +293,18 @@
 (defun estimate-suffix-start-time (original-start-time suffix-duration)
   (local-time:timestamp+ original-start-time (truncate (* 1000000000 suffix-duration)) :nsec))
 
-(defun split-alignment (alignment split-point)
+(defun split-alignment (alignment split-point suffix-number prefix-number)
   (flet ((set-tag (alignment tag-id tag-type value)
            (let ((tag (faster/bam::alignment-tag alignment tag-id)))
-             (when tag
-               (assert (eql (faster/bam::tag-type tag) tag-type) ()
-                 "Mismatched tag type ~S for tag ~A when splitting alignment."
-                 tag-type tag)
-               (setf (faster/bam::tag-value tag) value))))
+             (if tag
+               (progn (assert (eql (faster/bam::tag-type tag) tag-type) ()
+                        "Mismatched tag type ~S for tag ~A when splitting alignment."
+                        tag-type tag)
+                      (setf (faster/bam::tag-value tag) value))
+               (push (faster/bam::make-tag :id (coerce tag-id '(simple-base-string 2))
+                                           :type tag-type
+                                           :value value)
+                     (faster/bam::alignment-tags alignment)))))
          (remove-tag (alignment tag-id)
            (alexandria:removef (faster/bam::alignment-tags alignment) tag-id
                                :key #'faster/bam::tag-id :test #'string=)))
@@ -336,10 +346,20 @@
       (dolist (id '("ts" "ns" "sm" "sd" "sv" "mv"))
         (remove-tag p id)
         (remove-tag s id))
-      (setf (faster/bam::alignment-read-name p) (str:concat (faster/bam::alignment-read-name p) "_split-0")
-            (faster/bam::alignment-read-name s) (str:concat (faster/bam::alignment-read-name s) "_split-1")
-            (faster/bam::alignment-tags p) (faster/bam::copy-alignment-tags (faster/bam::alignment-tags p))
-            (faster/bam::alignment-tags s) (faster/bam::copy-alignment-tags (faster/bam::alignment-tags s))
+      (setf (faster/bam::alignment-read-name p)
+            (if prefix-number
+              (format nil "~A_split-~D" (faster/bam::alignment-read-name p) prefix-number)
+              (faster/bam::alignment-read-name p))
+
+            (faster/bam::alignment-read-name s)
+            (format nil "~A_split-~D" (faster/bam::alignment-read-name s) suffix-number)
+
+            (faster/bam::alignment-tags p)
+            (faster/bam::copy-alignment-tags (faster/bam::alignment-tags p))
+
+            (faster/bam::alignment-tags s)
+            (faster/bam::copy-alignment-tags (faster/bam::alignment-tags s))
+
             (faster/bam::alignment-seq p) p-seq
             (faster/bam::alignment-seq s) s-seq
             (faster/bam::alignment-phred p) p-phred
@@ -350,12 +370,48 @@
       (set-tag s "du" #\f s-dur)
       (set-tag p "st" #\Z (format-dorado-timestring p-start-time))
       (set-tag s "st" #\Z (format-dorado-timestring s-start-time))
+      (set-tag s "sn" #\I suffix-number)
+      (when prefix-number
+        (set-tag p "sn" #\I prefix-number))
       (cons p s))))
 
 
-(defun split/bam (alignment point)
-  (destructuring-bind (prefix . suffix) (split-alignment alignment point)
-    (list prefix suffix)))
+
+(defun compute-reversed-split-points (given-split-points alignment)
+  (let ((length (length (faster/bam::alignment-seq alignment))))
+    (mapcar (lambda (x) (- length x)) given-split-points)))
+
+(defun compute-split-points (given-split-points alignment)
+  (sort (if (faster/bam::revcompp alignment)
+          (compute-reversed-split-points given-split-points alignment)
+          given-split-points)
+        #'>))
+
+(defun compute-split-numbers (split-points alignment)
+  (let ((result (alexandria:iota (1+ (length split-points)))))
+    (unless (faster/bam::revcompp alignment)
+      (setf result (nreverse result)))
+    result))
+
+
+(defun split/bam (alignment points)
+  (let ((points (compute-split-points points alignment))
+        (numbers (compute-split-numbers points alignment)))
+    (loop :with result = (list)
+          :with alignment = alignment
+          :for (point . remaining) :on points
+          :for suffix-number :in numbers
+          :for next-number :in (rest numbers)
+          :for prefix-number = (if (null remaining)
+                                 next-number
+                                 nil)
+          :for (prefix . suffix) = (split-alignment alignment point
+                                                    suffix-number prefix-number)
+          :do (progn (push suffix result)
+                     (if (null remaining)
+                       (push prefix result)
+                       (setf alignment prefix)))
+          :finally (return result))))
 
 
 ;;;; Work ---------------------------------------------------------------------
@@ -369,13 +425,12 @@
       (list))))
 
 (defun work/bam (splits alignment)
-  (let* ((read-id (faster/bam::alignment-read-name alignment))
-         (split-points (gethash read-id splits)))
-    (if split-points
-      (progn
-        (assert (= (length split-points) 1) () "TODO: Support multiple split points")
-        (split/bam alignment (first split-points)))
-      (list))))
+  (when (faster/bam::primaryp alignment)
+    (let* ((read-id (faster/bam::alignment-read-name alignment))
+           (split-points (gethash read-id splits)))
+      (if split-points
+        (split/bam alignment split-points)
+        (list)))))
 
 
 ;;;; Output -------------------------------------------------------------------
@@ -433,6 +488,7 @@
     (ecase *input-format*
       (:fastq (run/fastq reads-path splits output-path))
       (:bam (run/bam reads-path splits output-path)))))
+
 
 ;;;; UI -----------------------------------------------------------------------
 
@@ -572,7 +628,10 @@
 ;;      "../results/tinytest-fastq/split-points.csv"
 ;;      "../results/tinytest-fastq/split-reads.fastq")
 
-;; (let ((*input-format* :bam))
-;;   (run "../data/giab-tiny/tiny.bam"
-;;        "../results/tinytest-fastq/split-points.csv"
-;;        "../results/tinytest-fastq/split-reads.bam"))
+;; (let ((*input-format* :bam)
+;;       (*interactive* t)
+;;       (*report-progress* t)
+;;       (*worker-threads* 1))
+;;   (run "./data/chrM.bam"
+;;        "./data/chrM-splits.csv"
+;;        "./results/chrM-done.bam"))
